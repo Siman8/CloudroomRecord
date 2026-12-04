@@ -154,3 +154,7 @@
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] { --ink:#202a27; --muted:#74817d; --line:#e4eae7; --green:#247b5c; --green-soft:#e8f4ee; --blue:#3a7f9e; --orange:#bd792b; --red:#bd5a53; --panel:#fff; --shadow:0 5px 20px rgba(26,54,43,.045); color:#202a27; background:#f4f7f6; }
 }
+
+.table-status-warn { background: #fff0dc; color: #9a5b12; }
+:root[data-theme="dark"] .table-status-warn,
+:root[data-theme="auto"] .table-status-warn { background: #493922; color: #f0c27d; }

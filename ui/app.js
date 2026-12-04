@@ -251,7 +251,11 @@ function renderStats() {
   $('stats-days').textContent=`${statsRecords.filter(r=>r.overtime_minutes>0).length} 个加班日`;
   $('stats-anomalies').textContent=`${statsRecords.filter(r=>isAnomaly(r.status)).length} 天`;
   $('stats-manual').textContent=`${statsRecords.filter(r=>r.manual).length} 天`;
-  $('stats-table').innerHTML=statsRecords.map(r=>`<tr><td>${r.day}</td><td>${r.day_type==='workday'?'工作日':'休息日'}</td><td>${r.start_time||'—'}</td><td>${r.expected_end||'—'}</td><td>${r.end_time||'—'}</td><td>${r.overtime_minutes?hourText(r.overtime_minutes):'—'}</td><td><span class="table-status">${r.status}</span></td></tr>`).join('');
+  $('stats-table').innerHTML=statsRecords.map(r=>{
+    const status=r.day_type==='restday'&&r.status==='待补录'?'':r.status;
+    const warning=r.day_type==='workday'&&['迟到','提前下班','无打卡记录'].includes(status);
+    return `<tr><td>${r.day}</td><td>${r.day_type==='workday'?'工作日':'休息日'}</td><td>${r.start_time||'—'}</td><td>${r.expected_end||'—'}</td><td>${r.end_time||'—'}</td><td>${r.overtime_minutes?hourText(r.overtime_minutes):'—'}</td><td>${status?`<span class="table-status ${warning?'table-status-warn':''}">${escapeHtml(status)}</span>`:''}</td></tr>`;
+  }).join('');
 }
 function isAnomaly(status) {
   return ['无打卡记录','迟到','提前下班','整夜未锁','事件不完整'].includes(status);

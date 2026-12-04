@@ -361,9 +361,17 @@ fn calculate_day_with_settings(
 
     let is_unlock = |kind: &&str| *kind == "unlock" || *kind == "startup";
     let is_lock = |kind: &&str| *kind == "lock" || *kind == "shutdown";
-    let start = instants
-        .iter()
-        .find(|(_, kind)| is_unlock(kind))
+    let first_unlock = instants.iter().find(|(_, kind)| *kind == "unlock");
+    let startup_near_unlock = first_unlock.and_then(|(unlock_time, _)| {
+        instants.iter().find(|(time, kind)| {
+            *kind == "startup"
+                && *time <= *unlock_time
+                && (*unlock_time - *time).num_seconds() <= 5 * 60
+        })
+    });
+    let start = startup_near_unlock
+        .or(first_unlock)
+        .or_else(|| instants.iter().find(|(_, kind)| *kind == "startup"))
         .map(|(time, _)| *time);
     let end = instants
         .iter()
@@ -581,10 +589,18 @@ fn save_record(
     state: State<'_, AppState>,
     mut record: DailyRecord,
 ) -> Result<(), String> {
-    parse_date(&record.day)?;
+    let day = parse_date(&record.day)?;
     if !["workday", "restday"].contains(&record.day_type.as_str()) {
         return Err("日期类型无效".into());
     }
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let settings = read_attendance_settings(&db)?;
+    record.expected_end = expected_end_for_record(
+        day,
+        &record.day_type,
+        record.start_time.as_deref(),
+        &settings,
+    )?;
     record.manual = true;
     record.status = if record.note.is_empty() {
         "人工修改".into()
@@ -592,7 +608,6 @@ fn save_record(
         record.note.clone()
     };
     let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
     db.execute("INSERT INTO daily_records(day,data) VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET data=excluded.data", params![record.day, json]).map_err(|e| e.to_string())?;
     db.execute("INSERT INTO calendar_days(day,day_type,name,manual) VALUES(?1,?2,'手动设置',1) ON CONFLICT(day) DO UPDATE SET day_type=excluded.day_type,name='手动设置',manual=1", params![record.day, record.day_type]).map_err(|e| e.to_string())?;
     wake_notification_scheduler(&app);
@@ -2113,6 +2128,25 @@ fn expected_end_for_start(
         })
 }
 
+fn expected_end_for_record(
+    day: NaiveDate,
+    day_type: &str,
+    start_time: Option<&str>,
+    settings: &AttendanceSettings,
+) -> Result<Option<String>, String> {
+    if day_type != "workday" {
+        return Ok(None);
+    }
+    start_time
+        .map(|value| {
+            let start = parse_clock_time(value).map_err(|e| format!("上班{e}"))?;
+            Ok(expected_end_for_start(day, start, settings)
+                .format("%H:%M")
+                .to_string())
+        })
+        .transpose()
+}
+
 fn first_unlock_message(
     start: NaiveTime,
     expected_end: NaiveDateTime,
@@ -2983,6 +3017,43 @@ mod tests {
     }
 
     #[test]
+    fn actual_unlock_takes_precedence_over_earlier_system_startup() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let events = vec![
+            event("2026-12-04T04:24:17", "startup"),
+            event("2026-12-04T04:24:37", "startup"),
+            event("2026-12-04T09:10:27", "lock"),
+            event("2026-12-04T09:10:30", "unlock"),
+        ];
+        let record = calculate_day(day, "workday", &events, day.and_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(record.start_time.as_deref(), Some("09:10"));
+    }
+
+    #[test]
+    fn startup_within_five_minutes_before_unlock_is_the_attendance_start() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let events = vec![
+            event("2026-12-04T04:24:17", "startup"),
+            event("2026-12-04T09:09:27", "startup"),
+            event("2026-12-04T09:09:42", "startup"),
+            event("2026-12-04T09:10:30", "unlock"),
+        ];
+        let record = calculate_day(day, "workday", &events, day.and_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(record.start_time.as_deref(), Some("09:09"));
+    }
+
+    #[test]
+    fn startup_more_than_five_minutes_before_unlock_is_ignored() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let events = vec![
+            event("2026-12-04T09:04:59", "startup"),
+            event("2026-12-04T09:10:00", "unlock"),
+        ];
+        let record = calculate_day(day, "workday", &events, day.and_hms_opt(10, 0, 0).unwrap());
+        assert_eq!(record.start_time.as_deref(), Some("09:10"));
+    }
+
+    #[test]
     fn early_departure_grace_uses_configured_end_as_minimum() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
         let within_grace = vec![
@@ -3100,6 +3171,24 @@ mod tests {
         assert_eq!(
             expected_end_for_start(day, start, &settings),
             day.and_hms_opt(18, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn manual_start_time_recalculates_expected_end() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let settings = AttendanceSettings::default();
+        assert_eq!(
+            expected_end_for_record(day, "workday", Some("09:05"), &settings).unwrap(),
+            Some("18:05".into())
+        );
+        assert_eq!(
+            expected_end_for_record(day, "restday", Some("09:05"), &settings).unwrap(),
+            None
+        );
+        assert_eq!(
+            expected_end_for_record(day, "workday", None, &settings).unwrap(),
+            None
         );
     }
 
