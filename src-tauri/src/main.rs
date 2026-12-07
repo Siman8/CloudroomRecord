@@ -521,6 +521,13 @@ fn recalculate_day(
                 let mut preserved = record;
                 preserved.day_type = day_type(db, day)?;
                 (preserved.calendar_name, preserved.calendar_marker) = calendar_metadata(db, day)?;
+                // Attendance edits are represented by the record's manual
+                // flag, not a calendar_days override, but the month view must
+                // still expose the manual-adjustment marker.
+                preserved
+                    .calendar_name
+                    .get_or_insert_with(|| "手动调整".into());
+                preserved.calendar_marker = Some("调".into());
                 let updated = serde_json::to_string(&preserved).map_err(|e| e.to_string())?;
                 db.execute(
                     "UPDATE daily_records SET data=?2 WHERE day=?1",
@@ -3384,6 +3391,11 @@ mod tests {
             ],
         )
         .unwrap();
+
+        let manually_edited =
+            recalculate_day(&db, day, day.and_hms_opt(23, 0, 0).unwrap()).unwrap();
+        assert!(manually_edited.manual);
+        assert_eq!(manually_edited.calendar_marker.as_deref(), Some("调"));
 
         db.execute("DELETE FROM daily_records WHERE day=?1", [day.to_string()])
             .unwrap();

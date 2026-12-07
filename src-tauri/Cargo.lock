@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "mycardrecord"
-version = "1.0.16"
+version = "1.0.17"
 dependencies = [
  "chrono",
  "quick-xml 0.38.4",
