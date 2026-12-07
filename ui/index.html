@@ -42,7 +42,7 @@
               <div class="form-row"><label>上班时间<input id="edit-start" type="time"></label><label>实际下班<input id="edit-end" type="time"></label></div>
               <label>加班时长（小时）<input id="edit-overtime" type="number" min="0" step="0.5"></label>
               <label>备注<input id="edit-note" type="text" placeholder="异常说明或手动调整原因"></label>
-              <div class="form-footer"><span id="source-note">数据来源：系统事件 / 规则计算</span><button class="button primary" type="submit">保存修改</button></div>
+              <div class="form-footer"><span id="source-note">数据来源：系统事件 / 规则计算</span><div class="form-actions"><button id="clear-record-modifications" class="button clear-modifications hidden" type="button">清除修改</button><button id="save-record" class="button primary" type="submit" disabled>保存修改</button></div></div>
             </form>
           </section>
         </div>
@@ -77,6 +77,14 @@
       <p id="update-status" class="update-status">正在检查…</p><progress id="update-progress" class="update-progress hidden" max="100" value="0"></progress>
       <pre id="update-notes" class="update-notes hidden"></pre>
       <div class="intro-footer"><button id="update-close" class="button secondary" type="button">关闭</button><button id="update-fallback" class="button secondary hidden" type="button">前往 GitHub 手动下载</button><button id="update-open" class="button primary hidden" type="button">下载更新</button><button id="update-install" class="button primary hidden" type="button">确认升级</button></div>
+    </section>
+  </div>
+  <div id="confirm-clear-dialog" class="intro-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-clear-title" aria-describedby="confirm-clear-description">
+    <section class="intro-panel confirm-panel">
+      <div class="confirm-icon" aria-hidden="true">!</div>
+      <div class="intro-heading"><span class="eyebrow">确认操作</span><h2 id="confirm-clear-title">清除人工修改？</h2></div>
+      <p id="confirm-clear-description" class="confirm-description">此日期的上下班时间和加班时长将根据系统事件与考勤规则重新计算。</p>
+      <div class="intro-footer"><button id="confirm-clear-cancel" class="button secondary" type="button">取消</button><button id="confirm-clear-accept" class="button clear-modifications" type="button">清除修改</button></div>
     </section>
   </div>
   <script src="./app.js"></script>

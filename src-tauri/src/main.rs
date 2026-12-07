@@ -361,17 +361,9 @@ fn calculate_day_with_settings(
 
     let is_unlock = |kind: &&str| *kind == "unlock" || *kind == "startup";
     let is_lock = |kind: &&str| *kind == "lock" || *kind == "shutdown";
-    let first_unlock = instants.iter().find(|(_, kind)| *kind == "unlock");
-    let startup_near_unlock = first_unlock.and_then(|(unlock_time, _)| {
-        instants.iter().find(|(time, kind)| {
-            *kind == "startup"
-                && *time <= *unlock_time
-                && (*unlock_time - *time).num_seconds() <= 5 * 60
-        })
-    });
-    let start = startup_near_unlock
-        .or(first_unlock)
-        .or_else(|| instants.iter().find(|(_, kind)| *kind == "startup"))
+    let start = instants
+        .iter()
+        .find(|(_, kind)| is_unlock(kind))
         .map(|(time, _)| *time);
     let end = instants
         .iter()
@@ -609,9 +601,32 @@ fn save_record(
     };
     let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
     db.execute("INSERT INTO daily_records(day,data) VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET data=excluded.data", params![record.day, json]).map_err(|e| e.to_string())?;
-    db.execute("INSERT INTO calendar_days(day,day_type,name,manual) VALUES(?1,?2,'手动设置',1) ON CONFLICT(day) DO UPDATE SET day_type=excluded.day_type,name='手动设置',manual=1", params![record.day, record.day_type]).map_err(|e| e.to_string())?;
+    // Manual attendance edits should not create a calendar override: calendar
+    // metadata represents explicit day-type edits, not record editing state.
     wake_notification_scheduler(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn clear_record_modifications(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    day: String,
+) -> Result<DailyRecord, String> {
+    let date = parse_date(&day)?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM daily_records WHERE day=?1", [date.to_string()])
+        .map_err(|e| e.to_string())?;
+    // Older versions also wrote the attendance edit into calendar_days, which
+    // left the month view showing a stale “manual adjustment” marker.
+    db.execute(
+        "DELETE FROM calendar_days WHERE day=?1 AND manual=1 AND name='手动设置'",
+        [date.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    let record = recalculate_day(&db, date, Local::now().naive_local())?;
+    wake_notification_scheduler(&app);
+    Ok(record)
 }
 
 #[tauri::command]
@@ -658,7 +673,7 @@ fn query_windows_events(_start: NaiveDate, _end: NaiveDate) -> Result<Vec<RawEve
 #[cfg(windows)]
 mod windows_events {
     use super::RawEvent;
-    use chrono::{Local, NaiveDate};
+    use chrono::{Local, NaiveDate, Timelike};
     use quick_xml::{events::Event, Reader};
     use std::{ffi::c_void, mem::size_of, ptr};
     use windows_sys::Win32::{
@@ -808,6 +823,7 @@ mod windows_events {
         provider: String,
         user_sid: Option<String>,
         data: Vec<(Option<String>, String)>,
+        binary: Option<String>,
     }
 
     fn read_event_fields(xml: &str) -> Result<EventFields, String> {
@@ -820,6 +836,7 @@ mod windows_events {
         let mut provider = None;
         let mut user_sid = None;
         let mut data = Vec::new();
+        let mut binary = None;
         let mut current_data: Option<(Option<String>, String)> = None;
         loop {
             match reader
@@ -881,6 +898,7 @@ mod windows_events {
                                 field.1.push_str(&value);
                             }
                         }
+                        Some("Binary") => binary = Some(value),
                         _ => {}
                     }
                 }
@@ -903,7 +921,43 @@ mod windows_events {
             provider: provider.ok_or("事件缺少提供程序名称")?,
             user_sid,
             data,
+            binary,
         })
+    }
+
+    fn abnormal_shutdown_time(event: &EventFields) -> Option<chrono::NaiveDateTime> {
+        if event.event_id != 6008 {
+            return None;
+        }
+        let bytes = event
+            .binary
+            .as_deref()?
+            .as_bytes()
+            .chunks_exact(2)
+            .take(16)
+            .map(|pair| {
+                std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|v| u8::from_str_radix(v, 16).ok())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if bytes.len() < 16 {
+            return None;
+        }
+        let value = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as u32;
+        chrono::NaiveDate::from_ymd_opt(value(0) as i32, value(2), value(6))?.and_hms_milli_opt(
+            value(8),
+            value(10),
+            value(12),
+            value(14),
+        )
+    }
+
+    fn is_ignored_abnormal_night_restart(
+        shutdown: chrono::NaiveDateTime,
+        startup: chrono::NaiveDateTime,
+    ) -> bool {
+        shutdown.hour() < 6 && startup >= shutdown && (startup - shutdown).num_seconds() < 60 * 60
     }
 
     fn query_channel(channel: &str, xpath: &str) -> Result<Vec<String>, String> {
@@ -982,7 +1036,7 @@ mod windows_events {
             "*[System[EventID=811 and TimeCreated[@SystemTime >= '{}' and @SystemTime <= '{}']]]",
             start, end
         );
-        let system_query = format!("*[System[(EventID=1074 or EventID=6005 or EventID=6006 or EventID=12 or EventID=13) and TimeCreated[@SystemTime >= '{}' and @SystemTime <= '{}']]]", start, end);
+        let system_query = format!("*[System[(EventID=1074 or EventID=6005 or EventID=6006 or EventID=6008 or EventID=12 or EventID=13) and TimeCreated[@SystemTime >= '{}' and @SystemTime <= '{}']]]", start, end);
         let sid = current_user_sid()?;
         let mut records = Vec::new();
         for xml in query_channel("Microsoft-Windows-Winlogon/Operational", &winlogon_query)? {
@@ -1012,8 +1066,13 @@ mod windows_events {
                 });
             }
         }
+        let mut abnormal_shutdowns = Vec::new();
         for xml in query_channel("System", &system_query)? {
             let event = read_event_fields(&xml)?;
+            if let Some(time) = abnormal_shutdown_time(&event) {
+                abnormal_shutdowns.push(time);
+                continue;
+            }
             let kind = if event.event_id == 1074
                 || event.event_id == 6006
                 || (event.event_id == 13 && event.provider == "Microsoft-Windows-Kernel-General")
@@ -1033,6 +1092,21 @@ mod windows_events {
                 event_id: Some(event.record_id),
             });
         }
+        for record in &mut records {
+            if record.kind != "startup" {
+                continue;
+            }
+            let Ok(startup) = chrono::DateTime::parse_from_rfc3339(&record.timestamp) else {
+                continue;
+            };
+            let startup = startup.naive_local();
+            if abnormal_shutdowns
+                .iter()
+                .any(|shutdown| is_ignored_abnormal_night_restart(*shutdown, startup))
+            {
+                record.kind = "ignored_startup".into();
+            }
+        }
         records.sort_by(|left, right| left.timestamp.cmp(&right.timestamp));
         Ok(records)
     }
@@ -1045,7 +1119,8 @@ mod windows_events {
 
     #[cfg(test)]
     mod tests {
-        use super::read_event_fields;
+        use super::{abnormal_shutdown_time, is_ignored_abnormal_night_restart, read_event_fields};
+        use chrono::NaiveDate;
 
         #[test]
         fn parses_windows_event_xml_fields() {
@@ -1067,6 +1142,40 @@ mod windows_events {
         fn reports_missing_required_event_fields() {
             let error = read_event_fields("<Event><System/></Event>").unwrap_err();
             assert_eq!(error, "事件缺少 ID");
+        }
+
+        #[test]
+        fn parses_abnormal_shutdown_time_from_event_6008() {
+            let xml = r#"<Event><System><Provider Name="EventLog"/><EventID>6008</EventID><EventRecordID>136355</EventRecordID><TimeCreated SystemTime="2026-12-03T20:24:37.066Z"/></System><EventData><Data>3:59:11</Data><Data>2026/12/4</Data><Binary>EA070C000500040003003B000B003501</Binary></EventData></Event>"#;
+            let event = read_event_fields(xml).unwrap();
+            assert_eq!(
+                abnormal_shutdown_time(&event),
+                NaiveDate::from_ymd_opt(2026, 12, 4)
+                    .unwrap()
+                    .and_hms_milli_opt(3, 59, 11, 309)
+            );
+        }
+
+        #[test]
+        fn only_ignores_night_restart_less_than_one_hour_after_abnormal_shutdown() {
+            let date = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+            let shutdown = date.and_hms_opt(3, 59, 11).unwrap();
+            assert!(is_ignored_abnormal_night_restart(
+                shutdown,
+                date.and_hms_opt(4, 24, 19).unwrap()
+            ));
+            assert!(!is_ignored_abnormal_night_restart(
+                shutdown,
+                date.and_hms_opt(4, 59, 11).unwrap()
+            ));
+            assert!(!is_ignored_abnormal_night_restart(
+                date.and_hms_opt(6, 0, 0).unwrap(),
+                date.and_hms_opt(6, 1, 0).unwrap()
+            ));
+            assert!(!is_ignored_abnormal_night_restart(
+                date.and_hms_opt(3, 59, 11).unwrap(),
+                date.and_hms_opt(3, 50, 0).unwrap()
+            ));
         }
     }
 }
@@ -1200,19 +1309,7 @@ fn persist_synced_events(
         } else {
             dt.date()
         };
-        let key = format!(
-            "{}:{}:{}",
-            event.event_id.unwrap_or_default(),
-            event.timestamp,
-            event.kind
-        );
-        let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
-        added += db
-            .execute(
-                "INSERT OR IGNORE INTO raw_events(event_key,day,data) VALUES(?1,?2,?3)",
-                params![key, day.to_string(), json],
-            )
-            .map_err(|e| e.to_string())?;
+        added += persist_event(db, event, day)?;
     }
     let mut day = first;
     while day <= last {
@@ -1220,6 +1317,56 @@ fn persist_synced_events(
         day = day.succ_opt().unwrap();
     }
     Ok(added)
+}
+
+/// Store a synced Windows event, replacing a prior classification of the same
+/// system record (for example startup -> ignored_startup after detecting 6008).
+fn persist_event(db: &Connection, event: &RawEvent, day: NaiveDate) -> Result<usize, String> {
+    let key = format!(
+        "{}:{}:{}",
+        event.event_id.unwrap_or_default(),
+        event.timestamp,
+        event.kind
+    );
+    let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
+
+    // Older versions included kind in the key, so the same Windows event can
+    // already exist under a different classification. Remove only matching
+    // Windows records; manual events and unrelated source records are kept.
+    if event.source.starts_with("windows-") && event.event_id.is_some() {
+        let mut statement = db
+            .prepare("SELECT event_key,data FROM raw_events WHERE day=?1")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([day.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut stale_keys = Vec::new();
+        for row in rows {
+            let (existing_key, data) = row.map_err(|e| e.to_string())?;
+            if let Ok(existing) = serde_json::from_str::<RawEvent>(&data) {
+                if existing.source == event.source
+                    && existing.event_id == event.event_id
+                    && existing.timestamp == event.timestamp
+                    && existing.kind != event.kind
+                {
+                    stale_keys.push(existing_key);
+                }
+            }
+        }
+        drop(statement);
+        for stale_key in stale_keys {
+            db.execute("DELETE FROM raw_events WHERE event_key=?1", [stale_key])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    db.execute(
+        "INSERT OR IGNORE INTO raw_events(event_key,day,data) VALUES(?1,?2,?3)",
+        params![key, day.to_string(), json],
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn mark_month_events_synced(db: &Connection, year: i32, month: u32) -> Result<(), String> {
@@ -2345,17 +2492,8 @@ fn sync_recent_events(app: &AppHandle, allow_first_unlock_notification: bool) {
                         } else {
                             local.date()
                         };
-                        let key = format!(
-                            "{}:{}:{}",
-                            event.event_id.unwrap_or_default(),
-                            event.timestamp,
-                            event.kind
-                        );
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let inserted = db.execute(
-                                "INSERT OR IGNORE INTO raw_events(event_key,day,data) VALUES(?1,?2,?3)",
-                                params![key, day.to_string(), json],
-                            ).unwrap_or(0) == 1;
+                        if let Ok(inserted) = persist_event(&db, &event, day) {
+                            let inserted = inserted == 1;
                             if inserted
                                 && allow_first_unlock_notification
                                 && first_unlock.as_ref().is_some_and(|first| {
@@ -2612,6 +2750,7 @@ fn main() {
             get_record,
             get_month,
             save_record,
+            clear_record_modifications,
             set_day_type,
             sync_month_events,
             set_company_workday,
@@ -2818,6 +2957,29 @@ mod tests {
     }
 
     #[test]
+    fn resync_replaces_cached_startup_classification_without_losing_event() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE raw_events(event_key TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let mut old = RawEvent {
+            timestamp: "2026-12-04T04:24:17+08:00".into(),
+            kind: "startup".into(),
+            source: "windows-system-log".into(),
+            event_id: Some(136300),
+        };
+        persist_event(&db, &old, day).unwrap();
+
+        old.kind = "ignored_startup".into();
+        persist_event(&db, &old, day).unwrap();
+        let rows = load_events(&db, day).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "ignored_startup");
+    }
+
+    #[test]
     fn company_saturday_skips_holiday_and_makeup_saturday_even_for_past_months() {
         let db = calendar_test_db();
         db.execute(
@@ -3017,11 +3179,11 @@ mod tests {
     }
 
     #[test]
-    fn actual_unlock_takes_precedence_over_earlier_system_startup() {
+    fn abnormal_night_restart_does_not_become_attendance_start() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let events = vec![
-            event("2026-12-04T04:24:17", "startup"),
-            event("2026-12-04T04:24:37", "startup"),
+            event("2026-12-04T04:24:17", "ignored_startup"),
+            event("2026-12-04T04:24:37", "ignored_startup"),
             event("2026-12-04T09:10:27", "lock"),
             event("2026-12-04T09:10:30", "unlock"),
         ];
@@ -3030,10 +3192,9 @@ mod tests {
     }
 
     #[test]
-    fn startup_within_five_minutes_before_unlock_is_the_attendance_start() {
+    fn normal_startup_remains_the_attendance_start() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let events = vec![
-            event("2026-12-04T04:24:17", "startup"),
             event("2026-12-04T09:09:27", "startup"),
             event("2026-12-04T09:09:42", "startup"),
             event("2026-12-04T09:10:30", "unlock"),
@@ -3043,14 +3204,14 @@ mod tests {
     }
 
     #[test]
-    fn startup_more_than_five_minutes_before_unlock_is_ignored() {
+    fn normal_startup_is_not_discarded_when_unlock_is_later() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let events = vec![
             event("2026-12-04T09:04:59", "startup"),
             event("2026-12-04T09:10:00", "unlock"),
         ];
         let record = calculate_day(day, "workday", &events, day.and_hms_opt(10, 0, 0).unwrap());
-        assert_eq!(record.start_time.as_deref(), Some("09:10"));
+        assert_eq!(record.start_time.as_deref(), Some("09:04"));
     }
 
     #[test]
@@ -3190,6 +3351,57 @@ mod tests {
             expected_end_for_record(day, "workday", None, &settings).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn clearing_manual_record_recalculates_and_month_query_uses_new_record() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE daily_records(day TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE raw_events(event_key TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL); CREATE TABLE calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0); CREATE TABLE company_workdays(month TEXT PRIMARY KEY, day TEXT NOT NULL UNIQUE); CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let mut manual = calculate_day(day, "workday", &[], day.and_hms_opt(23, 0, 0).unwrap());
+        manual.manual = true;
+        manual.start_time = Some("10:15".into());
+        manual.end_time = Some("19:00".into());
+        db.execute(
+            "INSERT INTO daily_records(day,data) VALUES(?1,?2)",
+            params![day.to_string(), serde_json::to_string(&manual).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO calendar_days(day,day_type,name,manual) VALUES(?1,'workday','手动设置',1)",
+            [day.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO raw_events(event_key,day,data) VALUES(?1,?2,?3)",
+            params![
+                "event-1",
+                day.to_string(),
+                serde_json::to_string(&event("2026-12-04T09:00:00", "unlock")).unwrap()
+            ],
+        )
+        .unwrap();
+
+        db.execute("DELETE FROM daily_records WHERE day=?1", [day.to_string()])
+            .unwrap();
+        db.execute(
+            "DELETE FROM calendar_days WHERE day=?1 AND manual=1 AND name='手动设置'",
+            [day.to_string()],
+        )
+        .unwrap();
+        let recalculated = recalculate_day(&db, day, day.and_hms_opt(23, 0, 0).unwrap()).unwrap();
+        assert!(!recalculated.manual);
+        assert_eq!(recalculated.start_time.as_deref(), Some("09:00"));
+        let (_, marker) = calendar_metadata(&db, day).unwrap();
+        assert_ne!(marker.as_deref(), Some("调"));
+
+        let month_view_record =
+            recalculate_day(&db, day, day.and_hms_opt(23, 0, 0).unwrap()).unwrap();
+        assert!(!month_view_record.manual);
+        assert_eq!(month_view_record.start_time.as_deref(), Some("09:00"));
     }
 
     #[test]

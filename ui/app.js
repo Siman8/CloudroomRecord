@@ -7,7 +7,7 @@ const invoke = (command, args = {}) => {
   return tauriInvoke(command, args);
 };
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = '1.0.12';
+const APP_VERSION = '1.0.16';
 const THEME_MODES = new Set(['auto', 'light', 'dark']);
 const pad = (n) => String(n).padStart(2, '0');
 function isoDate(d) { return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; }
@@ -17,6 +17,7 @@ let statsMonth = (() => { const now = new Date(); return new Date(now.getFullYea
 let monthRecords = [];
 let statsRecords = [];
 let currentRecord = null;
+let recordFormSnapshot = null;
 let recordLoadSequence = 0;
 let toastTimer;
 let liveOvertimeExpectedEnd = null;
@@ -133,13 +134,51 @@ function renderRecord(r, events) {
   $('edit-start').value = r.start_time || ''; $('edit-end').value = todayRecordIsOpen ? '' : (r.end_time || '');
   $('edit-overtime').value = (r.overtime_minutes / 60) || 0; $('edit-note').value = r.note || '';
   $('source-note').textContent = r.manual ? '数据来源：人工修改' : '数据来源：系统事件 / 规则计算';
+  recordFormSnapshot = getRecordFormValues();
+  $('save-record').disabled = true;
+  $('clear-record-modifications').classList.toggle('hidden', !r.manual);
   $('event-count').textContent = `${events.length} 条`;
   $('event-list').innerHTML = events.length ? [...events].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp)).map(e => {
     const t = new Date(e.timestamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
     const lock = e.kind === 'lock' || e.kind === 'shutdown';
-    const label = e.kind === 'shutdown' ? '系统关机时间' : e.kind === 'startup' ? '系统开机时间' : lock ? '锁定电脑' : '解锁电脑';
+    const label = e.kind === 'shutdown' ? '系统关机时间' : e.kind === 'startup' ? '系统开机时间' : e.kind === 'ignored_startup' ? '系统开机时间（非正常重启，不计考勤）' : lock ? '锁定电脑' : '解锁电脑';
     return `<div class="event-row ${lock?'lock':''}"><i class="event-dot"></i><span class="event-kind">${label}${e.source === 'manual'?' · 手动':''}</span><time class="event-time">${t}</time></div>`;
   }).join('') : '<div class="empty-state">尚无锁屏、解锁或开关机事件<br>可同步系统记录，或直接填写当日时间</div>';
+}
+function getRecordFormValues() {
+  return JSON.stringify({
+    start: $('edit-start').value || '',
+    end: $('edit-end').value || '',
+    overtime: Number($('edit-overtime').value || 0),
+    note: $('edit-note').value || '',
+  });
+}
+function updateRecordFormDirtyState() {
+  $('save-record').disabled = recordFormSnapshot === null || getRecordFormValues() === recordFormSnapshot;
+}
+function confirmClearModifications(day) {
+  const dialog = $('confirm-clear-dialog');
+  $('confirm-clear-description').textContent = `${day} 的上下班时间和加班时长将根据系统事件与考勤规则重新计算。`;
+  dialog.classList.remove('hidden');
+  $('confirm-clear-accept').focus();
+  return new Promise(resolve => {
+    const finish = value => {
+      dialog.classList.add('hidden');
+      $('confirm-clear-accept').removeEventListener('click', accept);
+      $('confirm-clear-cancel').removeEventListener('click', cancel);
+      dialog.removeEventListener('click', backdropClick);
+      document.removeEventListener('keydown', escapeKey);
+      resolve(value);
+    };
+    const accept = () => finish(true);
+    const cancel = () => finish(false);
+    const backdropClick = event => { if (event.target === dialog) cancel(); };
+    const escapeKey = event => { if (event.key === 'Escape') cancel(); };
+    $('confirm-clear-accept').addEventListener('click', accept);
+    $('confirm-clear-cancel').addEventListener('click', cancel);
+    dialog.addEventListener('click', backdropClick);
+    document.addEventListener('keydown', escapeKey);
+  });
 }
 function updateLiveOvertime() {
   if (!liveOvertimeDayType) return;
@@ -371,8 +410,21 @@ $('stats-month-next').addEventListener('click',()=>{statsMonth.setMonth(statsMon
 $('set-company-workday').addEventListener('click',setCompanyWorkday);
 $('day-type').addEventListener('change',async e=>{try{await invoke('set_day_type',{day:selected,dayType:e.target.value});await loadRecord();await loadMonth();setToast('日期类型已更新');}catch(err){setToast(String(err),'error');}});
 $('record-form').addEventListener('submit',async e=>{
-  e.preventDefault(); const overtimeHours=Number($('edit-overtime').value||0); const record={...(currentRecord||{}),day:selected,day_type:$('day-type').value==='auto'?(currentRecord?.day_type||'workday'):$('day-type').value,start_time:$('edit-start').value||null,end_time:$('edit-end').value||null,overtime_minutes:Math.round(overtimeHours*2)*30,status:'人工修改',manual:true,note:$('edit-note').value};
+  e.preventDefault(); if ($('save-record').disabled) return; const overtimeHours=Number($('edit-overtime').value||0); const record={...(currentRecord||{}),day:selected,day_type:$('day-type').value==='auto'?(currentRecord?.day_type||'workday'):$('day-type').value,start_time:$('edit-start').value||null,end_time:$('edit-end').value||null,overtime_minutes:Math.round(overtimeHours*2)*30,status:'人工修改',manual:true,note:$('edit-note').value};
   try{await invoke('save_record',{record});await loadRecord();await loadMonth();setToast('当日记录已保存');}catch(err){setToast(String(err),'error');}
+});
+['edit-start','edit-end','edit-overtime','edit-note'].forEach(id=>$(id).addEventListener('input',updateRecordFormDirtyState));
+$('clear-record-modifications').addEventListener('click',async()=>{
+  if (!currentRecord?.manual) return;
+  if (!await confirmClearModifications(selected)) return;
+  const button=$('clear-record-modifications'); button.disabled=true;
+  try {
+    await invoke('clear_record_modifications',{day:selected});
+    await loadRecord();
+    await loadMonth();
+    setToast('已清除人工修改，记录已按事件和规则重新计算');
+  } catch(error) { setToast(String(error),'error'); }
+  finally { button.disabled=false; }
 });
 $('autostart').addEventListener('change',async e=>{try{await invoke('set_autostart',{enabled:e.target.checked});setToast(e.target.checked?'已启用开机自启':'已关闭开机自启');}catch(err){e.target.checked=!e.target.checked;setToast(String(err),'error');}});
 $('theme-mode').addEventListener('change',async e=>{

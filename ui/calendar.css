@@ -72,3 +72,4 @@
 .settings-actions>.button{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:100%;height:38px;min-width:0;padding:0 12px;line-height:1}
 .settings-actions .file-button{position:relative;overflow:hidden;cursor:pointer}
 @media(max-width:560px){.intro-panel{padding:22px 20px 18px}.intro-heading h2{font-size:18px}}
+.confirm-panel{width:min(420px,100%);padding:27px 28px 21px}.confirm-icon{width:38px;height:38px;display:grid;place-items:center;margin-bottom:15px;border-radius:12px;background:#fff0ef;color:#b34f48;font-size:20px;font-weight:700}.confirm-panel .intro-heading{margin-bottom:10px}.confirm-description{margin:0;color:#718078;font-size:12px;line-height:1.75}.confirm-panel .intro-footer{justify-content:flex-end;gap:8px;margin-top:23px}:root[data-theme="dark"] .confirm-icon,:root[data-theme="auto"] .confirm-icon{background:#422d2b;color:#efa39c}
