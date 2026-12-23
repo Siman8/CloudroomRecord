@@ -123,10 +123,67 @@ fn open_db(path: &PathBuf) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS raw_events(event_key TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS idx_events_day ON raw_events(day);
          CREATE TABLE IF NOT EXISTS calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE IF NOT EXISTS company_workdays(month TEXT PRIMARY KEY, day TEXT NOT NULL UNIQUE);
+         CREATE TABLE IF NOT EXISTS company_workdays(month TEXT NOT NULL, day TEXT PRIMARY KEY UNIQUE);
+         CREATE TABLE IF NOT EXISTS day_overrides(day TEXT NOT NULL, override_type TEXT NOT NULL, PRIMARY KEY(day,override_type));
          CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     ).map_err(|e| e.to_string())?;
+    migrate_company_workdays_schema(&db)?;
+    migrate_day_overrides_schema(&db)?;
+    db.execute(
+        "INSERT OR IGNORE INTO day_overrides(day,override_type) SELECT day,CASE WHEN name='请假' THEN 'leave' ELSE day_type END FROM calendar_days WHERE manual=1 AND (name='请假' OR name='手动设置') AND day_type IN ('workday','restday')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM calendar_days WHERE manual=1 AND (name='请假' OR name='手动设置')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(db)
+}
+
+fn migrate_company_workdays_schema(db: &Connection) -> Result<(), String> {
+    let company_workdays_sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='company_workdays'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if company_workdays_sql.contains("month TEXT PRIMARY KEY") {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE company_workdays_new(month TEXT NOT NULL, day TEXT PRIMARY KEY UNIQUE);
+             INSERT INTO company_workdays_new(month,day) SELECT month,day FROM company_workdays;
+             DROP TABLE company_workdays;
+             ALTER TABLE company_workdays_new RENAME TO company_workdays;
+             COMMIT;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn migrate_day_overrides_schema(db: &Connection) -> Result<(), String> {
+    let schema: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='day_overrides'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if schema.contains("day TEXT PRIMARY KEY") {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE day_overrides_new(day TEXT NOT NULL, override_type TEXT NOT NULL, PRIMARY KEY(day,override_type));
+             INSERT OR IGNORE INTO day_overrides_new(day,override_type) SELECT day,override_type FROM day_overrides;
+             DROP TABLE day_overrides;
+             ALTER TABLE day_overrides_new RENAME TO day_overrides;
+             COMMIT;",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn parse_date(day: &str) -> Result<NaiveDate, String> {
@@ -206,16 +263,15 @@ fn first_saturday(day: NaiveDate) -> NaiveDate {
 fn company_workday_date(db: &Connection, day: NaiveDate) -> Result<NaiveDate, String> {
     let first = first_saturday(day);
     let month_key = format!("{:04}-{:02}", day.year(), day.month());
-    let manual_company_day: Option<String> = db
+    let manual_company_day: bool = db
         .query_row(
-            "SELECT day FROM company_workdays WHERE month=?1",
-            [&month_key],
+            "SELECT EXISTS(SELECT 1 FROM company_workdays WHERE month=?1 AND day=?2)",
+            params![month_key, day.to_string()],
             |row| row.get(0),
         )
-        .optional()
         .map_err(|e| e.to_string())?;
-    if let Some(value) = manual_company_day {
-        return parse_date(&value);
+    if manual_company_day {
+        return Ok(day);
     }
     let calendar_entry: Option<(String, bool)> = db
         .query_row(
@@ -249,7 +305,7 @@ fn company_workday_date(db: &Connection, day: NaiveDate) -> Result<NaiveDate, St
 fn day_type(db: &Connection, day: NaiveDate) -> Result<String, String> {
     let override_value: Option<String> = db
         .query_row(
-            "SELECT day_type FROM calendar_days WHERE day=?1 AND manual=1",
+            "SELECT override_type FROM day_overrides WHERE day=?1 AND override_type IN ('workday','restday') ORDER BY override_type LIMIT 1",
             [day.to_string()],
             |row| row.get(0),
         )
@@ -276,6 +332,17 @@ fn calendar_metadata(
     db: &Connection,
     day: NaiveDate,
 ) -> Result<(Option<String>, Option<String>), String> {
+    let override_value: Option<String> = db
+        .query_row(
+            "SELECT override_type FROM day_overrides WHERE day=?1 AND override_type IN ('workday','restday') ORDER BY override_type LIMIT 1",
+            [day.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(value) = override_value {
+        return Ok((None, (value == "restday").then(|| "休".into())));
+    }
     let entry: Option<(String, String, bool)> = db
         .query_row(
             "SELECT day_type,name,manual FROM calendar_days WHERE day=?1",
@@ -297,6 +364,9 @@ fn calendar_metadata(
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        if explicitly_selected {
+            return Ok((Some("公司上班日".into()), Some("公司".into())));
+        }
         let shifted = day != first;
         if let Some((kind, name, false)) = entry.as_ref() {
             if kind == "workday" && !name.is_empty() {
@@ -307,12 +377,10 @@ fn calendar_metadata(
             }
         }
         return Ok((
-            Some(if explicitly_selected {
-                "手动指定公司上班日".into()
-            } else if shifted {
+            Some(if shifted {
                 "公司顺延上班".into()
             } else {
-                "公司固定上班".into()
+                "公司上班日".into()
             }),
             Some("公司".into()),
         ));
@@ -507,6 +575,32 @@ fn recalculate_day(
     day: NaiveDate,
     now: NaiveDateTime,
 ) -> Result<DailyRecord, String> {
+    let leave: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM day_overrides WHERE day=?1 AND override_type='leave')",
+            [day.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if leave {
+        let mut record = calculate_day_with_settings(
+            day,
+            &day_type(db, day)?,
+            &[],
+            now,
+            &read_attendance_settings(db)?,
+        );
+        record.status = "请假".into();
+        record.start_time = None;
+        record.expected_end = None;
+        record.end_time = None;
+        record.overtime_minutes = 0;
+        record.note = "请假".into();
+        (record.calendar_name, record.calendar_marker) = (Some("请假".into()), Some("假".into()));
+        let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO daily_records(day,data) VALUES(?1,?2) ON CONFLICT(day) DO UPDATE SET data=excluded.data", params![record.day, json]).map_err(|e| e.to_string())?;
+        return Ok(record);
+    }
     let existing: Option<String> = db
         .query_row(
             "SELECT data FROM daily_records WHERE day=?1",
@@ -553,7 +647,11 @@ fn get_record(state: State<'_, AppState>, day: String) -> Result<serde_json::Val
     let date = parse_date(&day)?;
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let record = recalculate_day(&db, date, Local::now().naive_local())?;
-    let events = load_events(&db, date)?;
+    let events = if record.status == "请假" {
+        Vec::new()
+    } else {
+        load_events(&db, date)?
+    };
     Ok(serde_json::json!({"record": record, "events": events}))
 }
 
@@ -593,6 +691,16 @@ fn save_record(
         return Err("日期类型无效".into());
     }
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    let is_leave: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM day_overrides WHERE day=?1 AND override_type='leave')",
+            [day.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if is_leave {
+        return Err("请假日期不能保存考勤记录，请先重置当日数据".into());
+    }
     let settings = read_attendance_settings(&db)?;
     record.expected_end = expected_end_for_record(
         day,
@@ -627,7 +735,27 @@ fn clear_record_modifications(
     // Older versions also wrote the attendance edit into calendar_days, which
     // left the month view showing a stale “manual adjustment” marker.
     db.execute(
-        "DELETE FROM calendar_days WHERE day=?1 AND manual=1 AND name='手动设置'",
+        "DELETE FROM raw_events WHERE day=?1 AND json_extract(data,'$.source')='manual'",
+        [date.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM day_overrides WHERE day=?1 AND override_type='leave'",
+        [date.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM day_overrides WHERE day=?1 AND override_type IN ('workday','restday')",
+        [date.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM company_workdays WHERE day=?1",
+        [date.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM calendar_days WHERE day=?1 AND manual=1",
         [date.to_string()],
     )
     .map_err(|e| e.to_string())?;
@@ -648,21 +776,36 @@ fn set_day_type(
         return Err("日期类型无效".into());
     }
     let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.execute(
+        "DELETE FROM day_overrides WHERE day=?1 AND override_type='leave'",
+        [&day],
+    )
+    .map_err(|e| e.to_string())?;
     if selected_type == "auto" {
+        db.execute(
+            "DELETE FROM day_overrides WHERE day=?1 AND override_type IN ('workday','restday')",
+            [&day],
+        )
+        .map_err(|e| e.to_string())?;
         db.execute(
             "DELETE FROM calendar_days WHERE day=?1 AND manual=1",
             [&day],
         )
         .map_err(|e| e.to_string())?;
     } else {
-        db.execute("INSERT INTO calendar_days(day,day_type,name,manual) VALUES(?1,?2,'手动设置',1) ON CONFLICT(day) DO UPDATE SET day_type=excluded.day_type,name='手动设置',manual=1", params![day, selected_type]).map_err(|e| e.to_string())?;
+        db.execute(
+            "DELETE FROM day_overrides WHERE day=?1 AND override_type IN ('workday','restday')",
+            [&day],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO day_overrides(day,override_type) VALUES(?1,?2) ON CONFLICT(day,override_type) DO NOTHING", params![day, selected_type]).map_err(|e| e.to_string())?;
+        db.execute(
+            "DELETE FROM calendar_days WHERE day=?1 AND manual=1 AND name='手动设置'",
+            [&day],
+        )
+        .map_err(|e| e.to_string())?;
     }
-    let effective = day_type(&db, parse_date(&day)?)?;
-    db.execute(
-        "UPDATE daily_records SET data=json_set(data,'$.day_type',?2) WHERE day=?1",
-        params![day, effective],
-    )
-    .map_err(|e| e.to_string())?;
+    recalculate_day(&db, parse_date(&day)?, Local::now().naive_local())?;
     wake_notification_scheduler(&app);
     Ok(())
 }
@@ -1285,18 +1428,14 @@ fn set_notification_settings(
 }
 
 #[tauri::command]
-fn set_company_workday(state: State<'_, AppState>, day: String) -> Result<(), String> {
+fn set_day_leave(app: AppHandle, state: State<'_, AppState>, day: String) -> Result<(), String> {
     let date = parse_date(&day)?;
-    if date.weekday() != chrono::Weekday::Sat {
-        return Err("公司上班日必须选择周六".into());
-    }
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    let month = format!("{:04}-{:02}", date.year(), date.month());
-    db.execute(
-        "INSERT INTO company_workdays(month,day) VALUES(?1,?2) ON CONFLICT(month) DO UPDATE SET day=excluded.day",
-        params![month, day],
-    )
-    .map_err(|e| e.to_string())?;
+    db.execute("INSERT INTO day_overrides(day,override_type) VALUES(?1,'leave') ON CONFLICT(day,override_type) DO NOTHING", [&day]).map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM daily_records WHERE day=?1", [day.as_str()])
+        .map_err(|e| e.to_string())?;
+    recalculate_day(&db, date, Local::now().naive_local())?;
+    wake_notification_scheduler(&app);
     Ok(())
 }
 
@@ -2759,8 +2898,8 @@ fn main() {
             save_record,
             clear_record_modifications,
             set_day_type,
+            set_day_leave,
             sync_month_events,
-            set_company_workday,
             get_calendar_info,
             export_backup,
             import_backup,
@@ -2888,7 +3027,7 @@ mod tests {
     fn calendar_test_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0); CREATE TABLE company_workdays(month TEXT PRIMARY KEY, day TEXT NOT NULL UNIQUE); CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            "CREATE TABLE calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0); CREATE TABLE company_workdays(month TEXT NOT NULL, day TEXT PRIMARY KEY UNIQUE); CREATE TABLE day_overrides(day TEXT NOT NULL, override_type TEXT NOT NULL, PRIMARY KEY(day,override_type)); CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .unwrap();
         db
@@ -3049,7 +3188,7 @@ mod tests {
         assert_eq!(day_type(&db, date).unwrap(), "workday");
         assert_eq!(
             calendar_metadata(&db, date).unwrap().0.as_deref(),
-            Some("手动指定公司上班日")
+            Some("公司上班日")
         );
     }
 
@@ -3364,7 +3503,7 @@ mod tests {
     fn clearing_manual_record_recalculates_and_month_query_uses_new_record() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE daily_records(day TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE raw_events(event_key TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL); CREATE TABLE calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0); CREATE TABLE company_workdays(month TEXT PRIMARY KEY, day TEXT NOT NULL UNIQUE); CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            "CREATE TABLE daily_records(day TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE raw_events(event_key TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL); CREATE TABLE calendar_days(day TEXT PRIMARY KEY, day_type TEXT NOT NULL, name TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0); CREATE TABLE company_workdays(month TEXT NOT NULL, day TEXT PRIMARY KEY UNIQUE); CREATE TABLE day_overrides(day TEXT NOT NULL, override_type TEXT NOT NULL, PRIMARY KEY(day,override_type)); CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
         .unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();

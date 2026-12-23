@@ -7,7 +7,7 @@ const invoke = (command, args = {}) => {
   return tauriInvoke(command, args);
 };
 const $ = (id) => document.getElementById(id);
-const APP_VERSION = '1.0.17';
+const APP_VERSION = '1.0.18';
 const THEME_MODES = new Set(['auto', 'light', 'dark']);
 const pad = (n) => String(n).padStart(2, '0');
 function isoDate(d) { return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`; }
@@ -106,9 +106,11 @@ function renderRecord(r, events) {
   const todayRecordIsOpen = selected === isoDate(new Date()) && !r.manual && activeUnlock !== null;
   $('metric-end').textContent = todayRecordIsOpen ? '--:--' : (r.end_time || '--:--');
   $('metric-overtime').innerHTML = `${(r.overtime_minutes/60).toFixed(r.overtime_minutes%60 ? 1 : 0)}<span>小时</span>`;
-  $('overtime-detail').textContent = r.day_type === 'workday'
-    ? '工作日需满2小时才计加班'
-    : '连续解锁满30分钟后计入加班';
+  $('overtime-detail').textContent = r.status === '请假'
+    ? '请假当天不计算加班'
+    : r.day_type === 'workday'
+      ? '工作日需满2小时才计加班'
+      : '连续解锁满30分钟后计入加班';
   liveOvertimeDayType = todayRecordIsOpen ? r.day_type : null;
   liveOvertimeExpectedEnd = r.day_type === 'workday' && todayRecordIsOpen && r.expected_end
     ? new Date(`${selected}T${r.expected_end}:00`)
@@ -127,18 +129,23 @@ function renderRecord(r, events) {
     '提前下班':'结束时间早于预计下班时间，请核对记录',
     '人工修改':'此日期包含手动修正',
     '整夜未锁':'未检测到结束锁屏或关机，已按 02:00 截止',
+    '请假':'全天请假，系统事件和手动记录均不参与计算',
   };
   $('banner-subtitle').textContent = subtitles[r.status] || '记录存在缺失，可同步事件或手动补充';
   $('record-status').textContent = r.status; $('record-status').className = `status-pill ${statusClass(r.status)}`;
-  $('day-type').value = r.manual ? r.day_type : (r.day_type || 'workday');
+  $('day-type-label').textContent = r.day_type === 'workday' ? '工作日' : '休息日';
   $('edit-start').value = r.start_time || ''; $('edit-end').value = todayRecordIsOpen ? '' : (r.end_time || '');
   $('edit-overtime').value = (r.overtime_minutes / 60) || 0; $('edit-note').value = r.note || '';
-  $('source-note').textContent = r.manual ? '数据来源：人工修改' : '数据来源：系统事件 / 规则计算';
+  $('source-note').textContent = r.status === '请假' ? '数据来源：请假设置' : (r.manual ? '数据来源：人工修改' : '数据来源：系统事件 / 规则计算');
   recordFormSnapshot = getRecordFormValues();
   $('save-record').disabled = true;
   $('clear-record-modifications').classList.toggle('hidden', !r.manual);
+  for (const id of ['edit-start','edit-end','edit-overtime','edit-note']) $(id).disabled = r.status === '请假';
+  $('save-record').disabled = true;
   $('event-count').textContent = `${events.length} 条`;
-  $('event-list').innerHTML = events.length ? [...events].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp)).map(e => {
+  $('event-list').innerHTML = r.status === '请假'
+    ? '<div class="empty-state">全天请假<br>系统事件和手动记录不参与计算</div>'
+    : events.length ? [...events].sort((a,b)=>Date.parse(a.timestamp)-Date.parse(b.timestamp)).map(e => {
     const t = new Date(e.timestamp).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
     const lock = e.kind === 'lock' || e.kind === 'shutdown';
     const label = e.kind === 'shutdown' ? '系统关机时间' : e.kind === 'startup' ? '系统开机时间' : e.kind === 'ignored_startup' ? '系统开机时间（非正常重启，不计考勤）' : lock ? '锁定电脑' : '解锁电脑';
@@ -210,8 +217,6 @@ function updateLiveOvertime() {
 async function loadMonth() {
   const year = viewMonth.getFullYear(), month = viewMonth.getMonth()+1;
   $('calendar-month-label').textContent = `${year} 年 ${month} 月`;
-  $('company-workday-date').min = `${year}-${pad(month)}-01`;
-  $('company-workday-date').max = isoDate(new Date(year, month, 0));
   try {
     const key=`${year}-${pad(month)}`;
     if (!monthSyncInFlight.has(key)) {
@@ -223,9 +228,6 @@ async function loadMonth() {
     const syncResult=await monthSyncInFlight.get(key);
     if (!syncResult.ok) monthSyncInFlight.delete(key);
     monthRecords = await invoke('get_month',{year,month}); renderMonth();
-    const firstSaturday = new Date(year, month - 1, 1);
-    while (firstSaturday.getDay() !== 6) firstSaturday.setDate(firstSaturday.getDate() + 1);
-    $('company-workday-date').value = monthRecords.find(record => record.calendar_name?.includes('公司上班'))?.day || monthRecords.find(record => record.calendar_marker === '公司')?.day || isoDate(firstSaturday);
   }
   catch(e) { setToast(String(e),'error'); }
 }
@@ -246,16 +248,6 @@ async function loadStatsMonth() {
     renderStats();
   } catch(e) { setToast(String(e),'error'); }
 }
-async function setCompanyWorkday() {
-  const day=$('company-workday-date').value;
-  if (!day) { setToast('请先选择日期','error'); return; }
-  try {
-    await invoke('set_company_workday',{day});
-    setToast(`${day} 已设为本月公司上班日`);
-    await loadMonth();
-    if (selected===day) await loadRecord();
-  } catch(e) { setToast(String(e),'error'); }
-}
 function renderMonth() {
   const first = new Date(viewMonth.getFullYear(),viewMonth.getMonth(),1);
   const offset = first.getDay();
@@ -271,18 +263,53 @@ function renderMonth() {
     const marker=r?.calendar_marker||'';
     const showMarker=marker&&marker!=='调';
     const markerClass=marker==='休'?'holiday':marker==='班'?'makeup':marker==='公司'?'company':'manual-day';
+    const leave=r?.status==='请假';
     const endLabel=r?.status==='整夜未锁'||!r?.end_time?'未锁':r.end_time;
     const timeLabel=r?.start_time?`${r.start_time} → ${endLabel}`:(r?.status==='整夜未锁'?'未锁':'');
     const holidayName=r?.calendar_name?`<span class="cell-name">${escapeHtml(r.calendar_name)}</span>`:'';
-    const title=[r?.calendar_name,marker==='公司'?'公司固定上班':marker==='调'?'手动调整':null,r?.status].filter(Boolean).join(' · ');
-    cells.push(`<button class="calendar-cell ${outside?'outside':''} ${weekend?'weekend':''} ${workday?'workday':''} ${key===selected?'selected':''} ${key===isoDate(new Date())?'today':''} ${alert?'alert':''} ${marker?`marked ${markerClass}`:''}" data-day="${key}" title="${escapeHtml(title)}"><span class="cell-head"><span class="cell-day">${d.getDate()}</span>${showMarker?`<span class="cell-marker ${markerClass}">${escapeHtml(marker)}</span>`:''}</span>${holidayName}${timeLabel?`<span class="cell-time">${escapeHtml(timeLabel)}</span>`:''}${r?.overtime_minutes?`<span class="cell-ot">加班 ${r.overtime_minutes/60}h</span>`:''}${alert?`<span class="cell-status">${escapeHtml(r.status)}</span>`:''}</button>`);
+    const title=[r?.calendar_name,marker==='调'?'手动调整':null,r?.status].filter(Boolean).join(' · ');
+    cells.push(`<button class="calendar-cell ${outside?'outside':''} ${weekend?'weekend':''} ${workday?'workday':''} ${key===selected?'selected':''} ${key===isoDate(new Date())?'today':''} ${alert?'alert':''} ${leave?'leave':''} ${marker&&!leave?`marked ${markerClass}`:''}" data-day="${key}" title="${escapeHtml(title)}"><span class="cell-head"><span class="cell-day">${d.getDate()}</span>${showMarker&&!leave?`<span class="cell-marker ${markerClass}">${escapeHtml(marker)}</span>`:''}</span>${leave?'<span class="cell-status">请假</span>':`${holidayName}${timeLabel?`<span class="cell-time">${escapeHtml(timeLabel)}</span>`:''}${r?.overtime_minutes?`<span class="cell-ot">加班 ${r.overtime_minutes/60}h</span>`:''}${alert?`<span class="cell-status">${escapeHtml(r.status)}</span>`:''}`}</button>`);
   }
   $('month-grid').innerHTML=cells.join('');
-  $('month-grid').querySelectorAll('[data-day]').forEach(el=>el.addEventListener('click',()=>{selected=el.dataset.day;loadRecord();renderMonth();showView('today');}));
+  $('month-grid').querySelectorAll('[data-day]').forEach(el=>{
+    el.addEventListener('click',()=>{if(el.classList.contains('leave')) return;selected=el.dataset.day;loadRecord();renderMonth();showView('today');});
+    el.addEventListener('contextmenu',event=>{event.preventDefault();showCalendarMenu(el,event.clientX,event.clientY);});
+  });
   const total=monthRecords.reduce((n,r)=>n+r.overtime_minutes,0);
   $('month-overtime').textContent=`${(total/60).toFixed(total%60?1:0)} 小时`;
   $('month-anomalies').textContent=`${monthRecords.filter(r=>isAnomaly(r.status)).length} 天`;
   $('month-workdays').textContent=`${monthRecords.filter(r=>r.day_type==='workday'&&r.start_time).length} 天`;
+}
+function closeCalendarMenu() { $('calendar-context-menu')?.classList.add('hidden'); }
+function showCalendarMenu(cell,x,y) {
+  const day=cell.dataset.day;
+  const record=monthRecords.find(item=>item.day===day);
+  const menu=$('calendar-context-menu');
+  menu.dataset.day=day;
+  menu.querySelector('[data-action="workday"]').classList.toggle('hidden',record?.day_type!=='restday');
+  menu.querySelector('[data-action="restday"]').classList.toggle('hidden',record?.day_type!=='workday');
+  menu.querySelector('[data-action="leave"]').classList.toggle('hidden',record?.day_type!=='workday');
+  menu.style.left=`${Math.min(x,window.innerWidth-190)}px`;
+  menu.style.top=`${Math.min(y,window.innerHeight-150)}px`;
+  menu.classList.remove('hidden');
+}
+document.addEventListener('click',event=>{if(!event.target.closest('#calendar-context-menu')) closeCalendarMenu();});
+$('calendar-context-menu').addEventListener('click',event=>{
+  const action=event.target.closest('[data-action]')?.dataset.action;
+  if(action) runCalendarAction(action,$('calendar-context-menu').dataset.day);
+});
+document.addEventListener('keydown',event=>{if(event.key==='Escape') closeCalendarMenu();});
+async function runCalendarAction(action,day) {
+  closeCalendarMenu();
+  try {
+    if(action==='leave') await invoke('set_day_leave',{day});
+    if(action==='workday') await invoke('set_day_type',{day,selectedType:'workday'});
+    if(action==='restday') await invoke('set_day_type',{day,selectedType:'restday'});
+    if(action==='reset') await invoke('clear_record_modifications',{day});
+    await loadMonth();
+    if(selected===day) await loadRecord();
+    setToast(action==='leave'?`${day} 已设为请假`:action==='workday'?`${day} 已设为上班日`:action==='restday'?`${day} 已设为休息日`:`${day} 数据已重置并重新计算`);
+  } catch(error) { setToast(String(error),'error'); }
 }
 function renderStats() {
   const total=statsRecords.reduce((n,r)=>n+r.overtime_minutes,0);
@@ -297,7 +324,7 @@ function renderStats() {
   }).join('');
 }
 function isAnomaly(status) {
-  return ['无打卡记录','迟到','提前下班','整夜未锁','事件不完整'].includes(status);
+  return ['无打卡记录','迟到','提前下班','整夜未锁','事件不完整','请假'].includes(status);
 }
 async function loadSettings() {
   try {
@@ -407,10 +434,8 @@ $('month-prev').addEventListener('click',()=>{viewMonth.setMonth(viewMonth.getMo
 $('month-next').addEventListener('click',()=>{viewMonth.setMonth(viewMonth.getMonth()+1);loadMonth();});
 $('stats-month-prev').addEventListener('click',()=>{statsMonth.setMonth(statsMonth.getMonth()-1);loadStatsMonth();});
 $('stats-month-next').addEventListener('click',()=>{statsMonth.setMonth(statsMonth.getMonth()+1);loadStatsMonth();});
-$('set-company-workday').addEventListener('click',setCompanyWorkday);
-$('day-type').addEventListener('change',async e=>{try{await invoke('set_day_type',{day:selected,dayType:e.target.value});await loadRecord();await loadMonth();setToast('日期类型已更新');}catch(err){setToast(String(err),'error');}});
 $('record-form').addEventListener('submit',async e=>{
-  e.preventDefault(); if ($('save-record').disabled) return; const overtimeHours=Number($('edit-overtime').value||0); const record={...(currentRecord||{}),day:selected,day_type:$('day-type').value==='auto'?(currentRecord?.day_type||'workday'):$('day-type').value,start_time:$('edit-start').value||null,end_time:$('edit-end').value||null,overtime_minutes:Math.round(overtimeHours*2)*30,status:'人工修改',manual:true,note:$('edit-note').value};
+  e.preventDefault(); if ($('save-record').disabled) return; const overtimeHours=Number($('edit-overtime').value||0); const record={...(currentRecord||{}),day:selected,day_type:currentRecord?.day_type||'workday',start_time:$('edit-start').value||null,end_time:$('edit-end').value||null,overtime_minutes:Math.round(overtimeHours*2)*30,status:'人工修改',manual:true,note:$('edit-note').value};
   try{await invoke('save_record',{record});await loadRecord();await loadMonth();setToast('当日记录已保存');}catch(err){setToast(String(err),'error');}
 });
 ['edit-start','edit-end','edit-overtime','edit-note'].forEach(id=>$(id).addEventListener('input',updateRecordFormDirtyState));

@@ -13,12 +13,18 @@
 .calendar-cell.weekend .cell-day{color:#d85d59}
 .calendar-cell:not(.marked){background:#fff}
 .calendar-cell:not(.marked):not(.weekend){background:#f1f8f3}
+.calendar-cell.workday:not(.marked){background:#f1f8f3}
 .calendar-cell.marked.holiday{background:#fff1ef}
 .calendar-cell.marked.makeup,.calendar-cell.marked.company{background:#edf3f8}
 .calendar-cell.marked.manual-day{background:#f7f4ff}
 .calendar-cell.alert{background:#fff1ef}
 .calendar-cell.selected.alert{background:#fff1ef}
 .calendar-cell.alert.workday,.calendar-cell.selected.alert.workday{background:#fff0dc}
+.calendar-cell.alert.leave,.calendar-cell.selected.alert.leave{background:#fff1ef}
+.day-type-wrap strong{font-size:13px;color:#34443b;font-weight:600}
+.calendar-context-menu{position:fixed;z-index:30;min-width:168px;padding:5px;border:1px solid #dfe7e2;border-radius:7px;background:#fff;box-shadow:0 8px 24px rgba(24,48,36,.18)}
+.calendar-context-menu button{display:block;width:100%;padding:9px 11px;border:0;border-radius:4px;background:transparent;color:#34423a;text-align:left;font:12px inherit;cursor:pointer}
+.calendar-context-menu button:hover{background:#edf5f0}
 .cell-head{display:flex;align-items:center;justify-content:space-between;min-height:20px}
 .calendar-cell .cell-day{font-size:15px;font-weight:650;font-variant-numeric:tabular-nums;color:#29332e}
 .calendar-cell.weekend .cell-day{color:#d85d59}
